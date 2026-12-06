@@ -1,0 +1,43 @@
+diff --git a/src/terminal/mouse.zig b/src/terminal/mouse.zig
+index 2b0740a32..6a2dbd046 100644
+--- a/src/terminal/mouse.zig
++++ b/src/terminal/mouse.zig
+@@ -157,11 +157,38 @@ const string_map = std.StaticStringMap(Shape).initComptime(.{
+     .{ "bottom_left_corner", .sw_resize },
+     .{ "left_side", .w_resize },
+     .{ "fleur", .all_scroll },
++
++    // X11 cursorfont/XCursor aliases, matching kitty
++    .{ "arrow", .default },
++    .{ "whats_this", .help },
++    .{ "hand2", .pointer },
++    .{ "pointing_hand", .pointer },
++    .{ "half-busy", .progress },
++    .{ "clock", .wait },
++    .{ "plus", .cell },
++    .{ "tcross", .crosshair },
++    .{ "ibeam", .text },
++    .{ "pointer-move", .move },
++    .{ "forbidden", .not_allowed },
++    .{ "openhand", .grab },
++    .{ "closedhand", .grabbing },
++    .{ "dnd-none", .grabbing },
++    .{ "sb_h_double_arrow", .ew_resize },
++    .{ "split_h", .ew_resize },
++    .{ "sb_v_double_arrow", .ns_resize },
++    .{ "split_v", .ns_resize },
++    .{ "size_bdiag", .nesw_resize },
++    .{ "size-bdiag", .nesw_resize },
++    .{ "size_fdiag", .nwse_resize },
++    .{ "size-fdiag", .nwse_resize },
++    .{ "zoom_in", .zoom_in },
++    .{ "zoom_out", .zoom_out },
+ });
+
+ test "cursor shape from string" {
+     const testing = std.testing;
+     try testing.expectEqual(Shape.default, Shape.fromString("default").?);
++    try testing.expectEqual(Shape.ew_resize, Shape.fromString("sb_h_double_arrow").?);
+ }
+
+ test {

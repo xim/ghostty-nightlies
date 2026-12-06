@@ -1,0 +1,165 @@
+#!/bin/bash
+# Build a ghostty .deb from the tip SOURCE_TARBALL (with .minisig next to it)
+# into OUT_DIR. Runs as root inside a debian/ubuntu container; installs its
+# own build dependencies. Fetches zig into ./zig and keeps zig's package cache
+# in ./zig-cache, so both can be cached between runs.
+# Env: UPSTREAM (deb upstream version), SHA, DATE, MAINTAINER, ZIG_VERSION.
+set -euo pipefail
+
+MINISIGN_KEY=RWQlAjJC23149WL2sEpT/l0QKy7hMIFhYdQOFy0Z7z7PbneUgvlsnYcV
+ZIG_MINISIGN_KEY=RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
+
+if [ $# -ne 2 ]; then
+  echo "Usage: build-deb SOURCE_TARBALL OUT_DIR" >&2
+  exit 2
+fi
+src=$(realpath "$1")
+mkdir -p "$2"
+out=$(realpath "$2")
+patches=$(dirname "$(realpath "$0")")/patches
+zig=$PWD/zig
+export ZIG_GLOBAL_CACHE_DIR=$PWD/zig-cache
+
+export DEBIAN_FRONTEND=noninteractive
+echo "Installing build dependencies"
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends -o Dpkg::Options::=--force-unsafe-io \
+  ca-certificates curl xz-utils minisign dpkg-dev pkg-config pandoc gettext libxml2-utils \
+  libgtk-4-dev libadwaita-1-dev libegl-dev distro-info-data patchelf \
+  libbz2-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libpng-dev zlib1g-dev libonig-dev >/dev/null
+
+. /etc/os-release
+arch=$(dpkg --print-architecture)
+# Match the repo's existing suffixes: ~ubuntu24.04, ~deb13 (testing has no VERSION_ID)
+case "$ID" in
+  ubuntu) distro_tag=ubuntu$VERSION_ID ;;
+  debian) distro_tag=deb$(awk -F, -v s="$VERSION_CODENAME" '$3 == s { print $1 }' /usr/share/distro-info/debian.csv) ;;
+esac
+case "$distro_tag" in ubuntu | deb | '') echo "Cannot derive version suffix for $ID $VERSION_CODENAME" >&2; exit 1 ;; esac
+deb_version="$UPSTREAM-1~nightly~$distro_tag"
+pkg=/tmp/pkg
+
+if [ ! -x "$zig/zig" ] || [ "$("$zig/zig" version)" != "$ZIG_VERSION" ]; then
+  echo "Fetching zig $ZIG_VERSION"
+  rm -rf "$zig" && mkdir "$zig"
+  zig_tarball=zig-$(uname -m)-linux-$ZIG_VERSION.tar.xz
+  curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$zig_tarball"
+  curl -fsSL -o /tmp/zig.tar.xz.minisig "https://ziglang.org/download/$ZIG_VERSION/$zig_tarball.minisig"
+  # The trusted comment names the file, so an older signed tarball can't stand in.
+  if ! minisign -Vm /tmp/zig.tar.xz -P "$ZIG_MINISIGN_KEY" | grep -F "file:$zig_tarball"$'\t' >/dev/null; then
+    echo "zig signature check failed for $zig_tarball" >&2
+    exit 1
+  fi
+  tar -xJf /tmp/zig.tar.xz -C "$zig" --strip-components=1
+fi
+
+echo "Verifying and extracting source"
+minisign -Vm "$src" -P "$MINISIGN_KEY"
+cd /tmp
+tar -xzf "$src"
+cd ghostty-*/
+
+echo "Patching source"
+# HB_BUFFER_CLUSTER_LEVEL_GRAPHEMES needs harfbuzz >= 11 and is unused by ghostty
+if ! grep -q HB_BUFFER_CLUSTER_LEVEL_GRAPHEMES /usr/include/harfbuzz/hb-buffer.h; then
+  sed -i '/\/\/\/ In `graphemes`/,/= c.HB_BUFFER_CLUSTER_LEVEL_GRAPHEMES,/d' pkg/harfbuzz/buffer.zig
+  if grep -q HB_BUFFER_CLUSTER_LEVEL_GRAPHEMES pkg/harfbuzz/buffer.zig; then
+    echo "harfbuzz GRAPHEMES patch did not apply" >&2; exit 1
+  fi
+fi
+for p in "$patches"/*.patch; do
+  patch -p1 --forward <"$p"
+done
+
+echo "Building"
+DESTDIR=$pkg "$zig/zig" build -j"$(nproc)" --summary all --prefix /usr \
+  -Doptimize=ReleaseFast -Dcpu=baseline -Dpie=true -Demit-docs \
+  -fsys=freetype -fsys=harfbuzz -fsys=fontconfig -fsys=libpng -fsys=zlib -fsys=oniguruma \
+  -fno-sys=gtk4-layer-shell \
+  -Dversion-string="$(cat VERSION)"
+# Keep only the content-addressed package fetches (p/); the rest grows unbounded.
+find "$ZIG_GLOBAL_CACHE_DIR" -mindepth 1 -maxdepth 1 ! -name p -exec rm -rf {} +
+
+echo "Packaging"
+find $pkg -name '*.a' -delete
+# Bundled layer-shell has an unversioned soname; keep it private.
+# zig also leaves a relative .zig-cache RUNPATH in the binary.
+mkdir -p $pkg/usr/lib/ghostty
+mv $pkg/usr/lib/libgtk4-layer-shell.so $pkg/usr/lib/ghostty/
+patchelf --set-rpath /usr/lib/ghostty $pkg/usr/bin/ghostty
+
+if [ -d $pkg/usr/share/zsh/site-functions ]; then
+  mkdir -p $pkg/usr/share/zsh/vendor-completions
+  mv $pkg/usr/share/zsh/site-functions/* $pkg/usr/share/zsh/vendor-completions/
+  rmdir $pkg/usr/share/zsh/site-functions
+fi
+
+doc=$pkg/usr/share/doc/ghostty
+mkdir -p $doc
+cp LICENSE $doc/copyright
+cat >$doc/changelog.Debian <<EOF
+ghostty ($deb_version) $VERSION_CODENAME; urgency=medium
+
+  * Snapshot of ghostty tip at $SHA ($DATE).
+    https://github.com/ghostty-org/ghostty/commit/$SHA
+
+ -- $MAINTAINER  $(date -R)
+EOF
+gzip -9n $doc/changelog.Debian
+
+# dpkg-shlibdeps insists on a debian/control
+mkdir -p debian
+printf 'Source: ghostty\n\nPackage: ghostty\nArchitecture: any\n' >debian/control
+depends=$(find $pkg -type f \( -path '*/bin/*' -o -name '*.so*' \) -exec dpkg-shlibdeps -O -l$pkg/usr/lib/ghostty {} + | sed -n 's/^shlibs:Depends=//p')
+
+mkdir -p $pkg/DEBIAN
+cat >$pkg/DEBIAN/control <<EOF
+Package: ghostty
+Version: $deb_version
+Architecture: $arch
+Maintainer: $MAINTAINER
+Installed-Size: $(du -sk --exclude=DEBIAN $pkg | cut -f1)
+Depends: $depends, libopengl0 | libgl1
+Provides: x-terminal-emulator
+Section: x11
+Priority: optional
+Homepage: https://ghostty.org/
+Description: Fast, feature-rich, and cross-platform terminal emulator
+ Unofficial snapshot build of the ghostty tip (${SHA:0:8}).
+EOF
+
+# Newer ncurses-term ships ghostty terminfo entries; divert them.
+cat >$pkg/DEBIAN/preinst <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = install ] || [ "$1" = upgrade ]; then
+  for f in g/ghostty x/xterm-ghostty; do
+    dpkg-divert --package ghostty --add --rename --divert "/usr/share/terminfo/$f.distrib" "/usr/share/terminfo/$f"
+  done
+fi
+EOF
+cat >$pkg/DEBIAN/postrm <<'EOF'
+#!/bin/sh
+set -e
+case "$1" in remove|purge|abort-install|disappear)
+  for f in g/ghostty x/xterm-ghostty; do
+    dpkg-divert --package ghostty --remove --rename --divert "/usr/share/terminfo/$f.distrib" "/usr/share/terminfo/$f"
+  done
+esac
+EOF
+cat >$pkg/DEBIAN/postinst <<'EOF'
+#!/bin/sh
+set -e
+[ "$1" = configure ] && update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/bin/ghostty 40
+exit 0
+EOF
+cat >$pkg/DEBIAN/prerm <<'EOF'
+#!/bin/sh
+set -e
+[ "$1" = remove ] && update-alternatives --remove x-terminal-emulator /usr/bin/ghostty
+exit 0
+EOF
+chmod 755 $pkg/DEBIAN/preinst $pkg/DEBIAN/postrm $pkg/DEBIAN/postinst $pkg/DEBIAN/prerm
+
+# Release assets mangle "~", so name by suite; consumers read Version from the .deb.
+dpkg-deb --root-owner-group -Zxz --build $pkg "$out/ghostty_${VERSION_CODENAME}_$arch.deb"
