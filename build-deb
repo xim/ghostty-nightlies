@@ -60,13 +60,6 @@ tar -xzf "$src"
 cd ghostty-*/
 
 echo "Patching source"
-# HB_BUFFER_CLUSTER_LEVEL_GRAPHEMES needs harfbuzz >= 11 and is unused by ghostty
-if ! grep -q HB_BUFFER_CLUSTER_LEVEL_GRAPHEMES /usr/include/harfbuzz/hb-buffer.h; then
-  sed -i '/\/\/\/ In `graphemes`/,/= c.HB_BUFFER_CLUSTER_LEVEL_GRAPHEMES,/d' pkg/harfbuzz/buffer.zig
-  if grep -q HB_BUFFER_CLUSTER_LEVEL_GRAPHEMES pkg/harfbuzz/buffer.zig; then
-    echo "harfbuzz GRAPHEMES patch did not apply" >&2; exit 1
-  fi
-fi
 for p in "$patches"/*.patch; do
   patch -p1 --forward <"$p"
 done
